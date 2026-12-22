@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scavenger Hunt</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#f6f4ff;color:#1d1a33;margin:0;padding:16px;max-width:560px;margin:auto}
+  h1{font-size:1.6rem;margin:8px 0}h2{font-size:1.1rem;margin:0 0 10px}
+  .card{background:#fff;border-radius:16px;padding:16px;margin:12px 0;box-shadow:0 2px 10px #0000000f}
+  input,button{font:inherit;width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #ccc;margin:5px 0}
+  button{background:#5b3df5;color:#fff;border:0;font-weight:600}
+  button.alt{background:#eae6ff;color:#3a23b8}button.no{background:#d93a4a}button.yes{background:#178a50}
+  button:disabled{opacity:.5}
+  .row{display:flex;gap:8px}.hide{display:none}
+  .dots{display:flex;gap:4px}.dots i{flex:1;height:8px;border-radius:4px;background:#ddd}
+  .dots .approved{background:#178a50}.dots .pending{background:#f0a500}.dots .rejected{background:#d93a4a}
+  table{width:100%;border-collapse:collapse}td{padding:8px 4px;border-bottom:1px solid #eee}td:last-child{text-align:right;font-weight:700}
+  img{width:100%;border-radius:10px}#msg{color:#b00020;min-height:1.2em}
+</style>
+</head>
+<body>
+<h1 id="title">Scavenger Hunt</h1>
+<div id="msg"></div>
+
+<div id="joinBox" class="card">
+  <h2>Join the hunt</h2>
+  <input id="name" placeholder="Team name" maxlength="30">
+  <button onclick="doJoin()">Start</button>
+  <input id="code" placeholder="Team code (only to get back in)" inputmode="numeric">
+  <button class="alt" onclick="doRejoin()">Rejoin my team</button>
+</div>
+
+<div id="playBox" class="card hide">
+  <h2 id="who"></h2>
+  <div class="dots" id="dots"></div>
+  <p id="task"></p>
+  <div id="upload">
+    <input type="file" id="file" accept="image/*">
+    <button id="send" onclick="doSend()">Send photo</button>
+  </div>
+</div>
+
+<div class="card"><h2>🏆 Live leaderboard</h2><table id="board"></table></div>
+
+<button class="alt" onclick="toggle('hostBox')">Host login</button>
+<div id="hostBox" class="card hide">
+  <input type="password" id="pw" placeholder="Host password">
+  <button onclick="openHost()">Show entries</button>
+  <div id="pending"></div>
+  <h2 id="decidedHead" class="hide">Decided (tap to change)</h2>
+  <div id="decided"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const toggle = id => $(id).classList.toggle('hide');
+let teamId = '', teamCode = '', password = '', taskNum = 0, sending = false;
+const cards = {};
+try { teamId = localStorage.getItem('huntTeam') || ''; } catch (e) {}
+
+function call(fn, args, ok, fail) {
+  fetch('/api', { method: 'POST', body: JSON.stringify({ fn, args }) })
+    .then(r => r.json()).then(r => { if (r.error) throw new Error(r.error); if (ok) ok(r.result); })
+    .catch(e => { $('msg').textContent = e.message; if (fail) fail(); scrollTo(0, 0); });
+}
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+
+function refresh() { call('getState', [teamId], render); }
+function render(s) {
+  $('title').textContent = s.title;
+  $('board').replaceChildren(...s.board.map((t, i) => {
+    const tr = el('tr');
+    tr.append(el('td', ['🥇','🥈','🥉'][i] || i + 1), el('td', t.name), el('td', t.done + '/' + s.total), el('td', t.score + ' pts'));
+    return tr;
+  }));
+  const me = s.me;
+  $('joinBox').classList.toggle('hide', !!me);
+  $('playBox').classList.toggle('hide', !me);
+  if (!me) return;
+  teamCode = me.code;
+  $('who').textContent = me.name + ' · team code ' + me.code;
+  $('dots').replaceChildren(...me.status.map(x => el('i', undefined, x)));
+  const c = me.current;
+  $('upload').classList.toggle('hide', !c);
+  if (c) {
+    if (taskNum !== c.num) $('file').value = '';
+    taskNum = c.num;
+    $('task').textContent = (c.retry ? '❌ Rejected, try again. ' : '') + 'Task ' + c.num + ' of ' + s.total + ': ' + c.text + ' (' + c.points + ' pts)';
+  } else {
+    $('task').textContent = me.status.includes('pending') ? '⏳ All sent! Waiting for the host to check.' : '🎉 All tasks complete!';
+  }
+}
+
+function joined(r) {
+  teamId = r.id; $('msg').textContent = '';
+  try { localStorage.setItem('huntTeam', teamId); } catch (e) {}
+  refresh();
+}
+function doJoin() { call('join', [$('name').value], joined); }
+function doRejoin() { call('rejoin', [$('name').value, $('code').value], joined); }
+
+// Shrinks the photo on the phone so it uploads quickly
+function doSend() {
+  const f = $('file').files[0];
+  if (!f || sending) { if (!f) $('msg').textContent = 'Choose a photo first'; return; }
+  const num = taskNum, img = new Image(), url = URL.createObjectURL(f);
+  const done = () => { sending = false; $('send').disabled = false; $('send').textContent = 'Send photo'; };
+  sending = true; $('send').disabled = true; $('send').textContent = 'Sending…'; $('msg').textContent = '';
+  img.onload = () => {
+    const scale = Math.min(1, 1400 / Math.max(img.width, img.height));
+    const c = el('canvas');
+    c.width = img.width * scale; c.height = img.height * scale;
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    URL.revokeObjectURL(url);
+    call('submitPhoto', [teamId, num, c.toDataURL('image/jpeg', 0.8).split(',')[1], teamCode],
+      () => { done(); $('file').value = ''; refresh(); }, done);
+  };
+  img.onerror = () => { done(); $('msg').textContent = 'Could not read that photo. Try a JPG or a screenshot of it.'; };
+  img.src = url;
+}
+
+function openHost() { password = $('pw').value; $('msg').textContent = ''; loadHost(); }
+function loadHost() {
+  if (!password) return;
+  call('hostList', [password], list => {
+    list.sort((a, b) => a.time - b.time).forEach(e => {
+      let k = cards[e.id];
+      if (!k) k = cards[e.id] = makeCard(e);
+      if (k.status !== e.status) {
+        k.status = e.status;
+        k.label.textContent = e.team + ' · task ' + e.num + ': ' + e.task + ' [' + e.status + ']';
+        $(e.status === 'pending' ? 'pending' : 'decided').append(k.box);
+      }
+    });
+    Object.keys(cards).forEach(id => { if (!list.some(e => e.id === id)) { cards[id].box.remove(); delete cards[id]; } });
+    $('decidedHead').classList.toggle('hide', !$('decided').children.length);
+  }, () => password = '');
+}
+function makeCard(e) {
+  const box = el('div', undefined, 'card'), label = el('p'), img = el('img'), row = el('div', undefined, 'row');
+  const view = el('button', 'View photo', 'alt');
+  const load = () => call('hostPhoto', [password, e.id], src => { img.src = src; view.remove(); });
+  view.onclick = load;
+  [['Accept', 'yes', true], ['Reject', 'no', false]].forEach(([text, cls, ok]) => {
+    const b = el('button', text, cls);
+    b.onclick = () => call('hostDecide', [password, e.id, ok], () => { loadHost(); refresh(); });
+    row.append(b);
+  });
+  box.append(label, img, view, row);
+  if (e.status === 'pending') load();
+  return { box: box, label: label, status: '' };
+}
+
+refresh();
+setInterval(() => { if (!document.hidden) { refresh(); loadHost(); } }, 15000);
+</script>
+</body>
+</html>
